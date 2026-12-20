@@ -8,6 +8,7 @@
 #include <map>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <set>
 #include <iostream>
 #include <iomanip>
@@ -35,6 +36,7 @@ constexpr size_t RETRY_TIMES = 30u;
 constexpr size_t RETRY_WAITS = 2u;
 constexpr size_t DEAD_LINK_TIMES_UP = 40u;	// second
 constexpr uint16_t FEC_WAITS = 3u;	// times
+constexpr size_t FEC_RCV_WINDOW_SIZE = std::bit_ceil<size_t>(FEC_WAITS + 1u);
 constexpr auto STUN_RESEND = std::chrono::seconds(30);
 constexpr auto FINDER_TIMEOUT_INTERVAL = std::chrono::seconds(1);
 constexpr auto CHANGEPORT_UPDATE_INTERVAL = std::chrono::seconds(1);
@@ -457,15 +459,52 @@ namespace packet
 	};
 }
 
+struct fec_rcv_group
+{
+	uint32_t sn = 0;
+	bool active = false;
+	bool restored = false;
+	uint16_t received_count = 0;
+	uint16_t original_received_count = 0;
+	size_t max_share_size = 0;
+	std::vector<std::vector<uint8_t>> shares;
+	std::vector<uint8_t> received_flags;
+
+	void reset(uint32_t new_sn, size_t total_shares)
+	{
+		sn = new_sn;
+		active = true;
+		restored = false;
+		received_count = 0;
+		original_received_count = 0;
+		max_share_size = 0;
+		if (shares.size() != total_shares)
+			shares.resize(total_shares);
+		if (received_flags.size() != total_shares)
+			received_flags.assign(total_shares, 0);
+		else
+			std::fill(received_flags.begin(), received_flags.end(), 0);
+	}
+};
+
 struct fec_control_data
 {
-	alignas(64) std::atomic<uint32_t> fec_snd_sn;
-	alignas(64) std::atomic<uint32_t> fec_snd_sub_sn;
-	std::vector<std::pair<std::unique_ptr<uint8_t[]>, size_t>> fec_snd_cache;
-	std::map<uint32_t, std::map<uint16_t, std::pair<std::unique_ptr<uint8_t[]>, size_t>>> fec_rcv_cache;	// uint32_t = snd_sn, uint16_t = sub_sn
-	std::unordered_set<uint32_t> fec_rcv_restored;
-	Botan::ZFEC *fecc;
+	alignas(64) std::atomic<uint32_t> fec_snd_sn{ 0 };
+	alignas(64) std::atomic<uint32_t> fec_snd_sub_sn{ 0 };
+	std::vector<uint8_t> fec_snd_cache;
+	std::vector<size_t> fec_snd_packet_sizes;
+	std::vector<uint8_t> fec_snd_aligned_cache;
+	std::array<fec_rcv_group, FEC_RCV_WINDOW_SIZE> fec_rcv_cache{};
+	uint32_t fec_rcv_latest_sn = 0;
+	bool fec_rcv_initialized = false;
+	Botan::ZFEC *fecc = nullptr;
+
+	void fec_snd_append(const uint8_t *data, size_t data_size);
+	void fec_snd_clear();
+	fec_rcv_group *fec_rcv_insert(uint32_t fec_sn, uint8_t fec_sub_sn, const uint8_t *fec_data_ptr, size_t fec_data_size, uint8_t max_fec_data_count, uint16_t total_fec_count);
 };
+
+std::pair<std::map<size_t, const uint8_t *>, size_t> fec_rcv_prepare_decode(fec_rcv_group &group);
 
 struct udp_mappings
 {

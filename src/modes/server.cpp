@@ -518,7 +518,7 @@ namespace modes
 		fec_control_data &fec_controllor = udp_session_ptr->fec_ingress_control;
 		if (data != nullptr && data_size > 0)
 		{
-			fec_controllor.fec_snd_cache.emplace_back(clone_into_pair(data, data_size));
+			fec_controllor.fec_snd_append(data, data_size);
 			auto [packed_data, packed_data_size] = udp_session_ptr->wrapper_ptr->prepend_header_fec(feature::raw_data, data, data_size, fec_controllor.fec_snd_sn.load(), fec_controllor.fec_snd_sub_sn++);
 
 			std::shared_ptr<uint8_t[]> original_cache_sp = std::move(original_cache);
@@ -536,9 +536,9 @@ namespace modes
 				});
 		}
 
-		if (fec_controllor.fec_snd_cache.size() == current_settings.fec_original_packet_count)
+		if (fec_controllor.fec_snd_packet_sizes.size() == current_settings.fec_original_packet_count)
 		{
-			auto [array_data, fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache);
+			auto [fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache, fec_controllor.fec_snd_packet_sizes, fec_controllor.fec_snd_aligned_cache);
 
 			auto encoder_fn_skip = [](size_t, const uint8_t *, size_t) {};
 			auto encoder_fn_invoke = [&](size_t share, const uint8_t bits[], size_t length)
@@ -554,8 +554,8 @@ namespace modes
 					int invoke_at = int(share >= current_settings.fec_original_packet_count);
 					encoder_cb_fn[invoke_at](share, bits, length);
 				};
-			fec_controllor.fecc->encode(array_data.get(), total_size, encoder_fn);
-			fec_controllor.fec_snd_cache.clear();
+			fec_controllor.fecc->encode(fec_controllor.fec_snd_aligned_cache.data(), total_size, encoder_fn);
+			fec_controllor.fec_snd_clear();
 			fec_controllor.fec_snd_sub_sn.store(0);
 			fec_controllor.fec_snd_sn++;
 		}
@@ -569,13 +569,12 @@ namespace modes
 		uint32_t fec_sn = packet_header.sn;
 		uint8_t fec_sub_sn = packet_header.sub_sn;
 
-		std::pair<std::unique_ptr<uint8_t[]>, size_t> &original_data = udp_session_ptr->fec_ingress_control.fec_rcv_cache[fec_sn][fec_sub_sn];
-		original_data.first = std::make_unique_for_overwrite<uint8_t[]>(fec_data_size);
-		original_data.second = fec_data_size;
-		std::copy_n(fec_data_ptr, fec_data_size, original_data.first.get());
-		fec_find_missings(udp_session_ptr.get(), udp_session_ptr->fec_ingress_control, fec_sn, current_settings.fec_original_packet_count);
+		uint8_t max_fec_data_count = current_settings.fec_original_packet_count;
+		uint16_t total_fec_count = (uint16_t)max_fec_data_count + (uint16_t)current_settings.fec_redundant_packet_count;
+		udp_session_ptr->fec_ingress_control.fec_rcv_insert(fec_sn, fec_sub_sn, fec_data_ptr, fec_data_size, max_fec_data_count, total_fec_count);
+		fec_find_missings(udp_session_ptr.get(), udp_session_ptr->fec_ingress_control, fec_sn, max_fec_data_count);
 
-		if (packet_header.sub_sn < current_settings.fec_original_packet_count)
+		if (packet_header.sub_sn < max_fec_data_count)
 		{
 			data_ptr = fec_data_ptr;
 			packet_data_size = fec_data_size;
@@ -588,37 +587,32 @@ namespace modes
 
 	void server_mode::fec_find_missings(udp_mappings *udp_session_ptr, fec_control_data &fec_controllor, uint32_t fec_sn, uint8_t max_fec_data_count)
 	{
-		for (auto iter = fec_controllor.fec_rcv_cache.begin(), next_iter = iter; iter != fec_controllor.fec_rcv_cache.end(); iter = next_iter)
+		if (!fec_controllor.fec_rcv_initialized)
+			return;
+
+		for (uint32_t offset = FEC_WAITS + 1; offset > 0; --offset)
 		{
-			++next_iter;
-			auto sn = iter->first;
-			auto &mapped_data = iter->second;
-			if (mapped_data.size() < max_fec_data_count)
+			uint32_t sn = fec_controllor.fec_rcv_latest_sn - (offset - 1);
+			fec_rcv_group &group = fec_controllor.fec_rcv_cache[sn % FEC_RCV_WINDOW_SIZE];
+			if (!group.active || group.sn != sn || group.restored)
+				continue;
+
+			if (group.received_count < max_fec_data_count)
+				continue;
+
+			if (group.original_received_count == max_fec_data_count)
 			{
-				if (fec_sn - sn > FEC_WAITS)
-				{
-					fec_controllor.fec_rcv_cache.erase(iter);
-					if (auto rcv_sn_iter = fec_controllor.fec_rcv_restored.find(sn);
-						rcv_sn_iter != fec_controllor.fec_rcv_restored.end())
-						fec_controllor.fec_rcv_restored.erase(rcv_sn_iter);
-				}
+				group.restored = true;
 				continue;
 			}
-			if (auto rcv_sn_iter = fec_controllor.fec_rcv_restored.find(sn); rcv_sn_iter != fec_controllor.fec_rcv_restored.end())
-			{
-				if (fec_sn - sn > FEC_WAITS)
-				{
-					fec_controllor.fec_rcv_cache.erase(iter);
-					fec_controllor.fec_rcv_restored.erase(rcv_sn_iter);
-				}
-				continue;
-			}
-			auto [recv_data, fec_align_length] = compact_into_container(mapped_data, max_fec_data_count);
-			auto array_data = mapped_pair_to_mapped_pointer(recv_data);
+
+			auto [array_data, fec_align_length] = fec_rcv_prepare_decode(group);
 			auto decoder_fn_skip = [](size_t, const uint8_t *, size_t) {};
 			auto decoder_fn_invoke = [&](size_t index, const uint8_t bits[], size_t length)
 				{
 					auto [missed_data_ptr, missed_data_size] = extract_from_container(bits);
+					if (missed_data_size == 0 || length < constant_values::fec_container_header || missed_data_size > length - constant_values::fec_container_header)
+						return;
 					std::shared_ptr<udp::endpoint> udp_endpoint = load_atomic_ptr(udp_session_ptr->ingress_source_endpoint);
 					std::unique_ptr<uint8_t[]> missed_data_buffer = std::make_unique_for_overwrite<uint8_t[]>(missed_data_size);
 					uint8_t *missed_data_buffer_ptr = missed_data_buffer.get();
@@ -631,7 +625,7 @@ namespace modes
 			Botan::ZFEC::output_cb_t decoder_cb_fn[2] = { decoder_fn_skip, decoder_fn_invoke };
 			auto decoder_fn = [&](size_t index, const uint8_t bits[], size_t length)
 				{
-					int invoke_at = int(!mapped_data.contains((uint16_t)index));
+					int invoke_at = int(index < max_fec_data_count && group.received_flags[index] == 0);
 					decoder_cb_fn[invoke_at](index, bits, length);
 				};
 
@@ -646,7 +640,7 @@ namespace modes
 				print_message_to_file(error_message, current_settings.log_messages);
 			}
 
-			fec_controllor.fec_rcv_restored.insert(sn);
+			group.restored = true;
 		}
 	}
 
